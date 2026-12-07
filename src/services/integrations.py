@@ -38,10 +38,14 @@ def definition(code: str) -> ModuleDefinition:
 async def delivery_selection(session, value):
   if value is None:
     return None
-  module = definition(value.module)
-  row = await session.get(IntegrationConfig, value.module)
-  if module.type != 'delivery' or row is None or not row.enabled:
-    raise JSRError('bad_request', message='Delivery module is not enabled')
+  if value.module == 'yandex_courier':
+    if value.data.keys() - {'recipient'}:
+      raise JSRError('bad_request', message='Unsupported manual delivery details')
+  else:
+    module = definition(value.module)
+    row = await session.get(IntegrationConfig, value.module)
+    if module.type != 'delivery' or row is None or not row.enabled:
+      raise JSRError('bad_request', message='Delivery module is not enabled')
   result = value.model_dump(mode='json')
   if 'recipient' in result['data']:
     try:

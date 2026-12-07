@@ -383,13 +383,17 @@ class ProductService:
       select(Attribute).options(raiseload("*"), selectinload(Attribute.options))
     )).all()
     categories = await self.session.execute(
-      select(Category, ~Category.products.any()).options(raiseload("*"))
+      select(
+        Category,
+        ~Category.products.any(),
+        Category.products.any(Product.archived.is_(False)),
+      ).options(raiseload("*"))
     )
     return dict(
       attributes=[attribute.json for attribute in attributes],
       categories=[
-        dict(category.json, empty=True) if empty else category.json
-        for category, empty in categories
+        dict(category.json, has_unarchived_products=has_unarchived, **({"empty": True} if empty else {}))
+        for category, empty, has_unarchived in categories
       ],
     )
 
