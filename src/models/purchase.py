@@ -85,6 +85,7 @@ class Purchase(Base):
 class PurchaseSubmission(Base):
   id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
   uuid: Mapped[UUID] = mapped_column(Uuid, nullable=False, unique=True)
+  warehouse_state: Mapped[str | None] = mapped_column(String(255), nullable=True)
   order_id: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
   purchase_id: Mapped[int] = mapped_column(Integer, ForeignKey('purchases.id'), nullable=False, unique=True)
 

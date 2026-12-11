@@ -2,7 +2,7 @@ import uuid
 from decimal import Decimal, ROUND_HALF_UP
 
 from fastapi import APIRouter, Depends, Header
-from sqlalchemy import select
+from sqlalchemy import String, cast, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
@@ -14,6 +14,7 @@ from src.models import AttributeOption, Offer, Payment, ProductAttribute, Produc
 
 Product = ProductVariant
 PropertyOption = AttributeOption
+from src.models.purchase import PurchaseSubmission
 from src.models.payment import PaymentStatus as ProviderPaymentStatus
 from src.models.delivery import DeliveryShipment
 from src.schemas.contact import normalize_contact_info
@@ -668,8 +669,19 @@ async def create_purchase(
 
 @router.get("/", response_model=PurchasesResponse, status_code=200, dependencies=[Depends(staff)])
 async def get_purchases(session: AsyncSession = Depends(get_db)) -> dict[str, list[dict]]:
+  completed_in_warehouse = select(PurchaseSubmission.id).where(
+    PurchaseSubmission.purchase_id == Purchase.id,
+    PurchaseSubmission.warehouse_state.in_(('собран', 'отгружен')),
+  ).exists()
+  successful_payment = select(Payment.id).where(
+    Payment.status == ProviderPaymentStatus.SUCCEEDED.value,
+    or_(Payment.id == Purchase.payment_id,
+      Payment.payment_metadata['purchase_uuid'].as_string() == Purchase.uuid,
+      Payment.payment_metadata['purchase_id'].as_string() == cast(Purchase.id, String)),
+  ).exists()
   result = await session.execute(
     select(Purchase)
+    .where(~completed_in_warehouse | successful_payment | Purchase.payment_id.is_(None))
     .options(selectinload(Purchase.payment))
     .order_by(Purchase.created.desc(), Purchase.id.desc())
   )
