@@ -6,8 +6,10 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 import uuid
 import math
+import hashlib
 
 from sqlalchemy import or_, select, update
+from sqlalchemy.orm import raiseload
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -154,26 +156,39 @@ class MoySkladImportService:
   async def _load_categories(
     self,
     importable: Sequence[tuple[Mapping[str, Any], list[Mapping[str, Any]]]],
-  ) -> dict[str, Category]:
-    names = {self._category_name(product) for product, _ in importable}
-    existing = (
-      await self.session.execute(
-        select(Category).where(Category.name.in_(names)).order_by(Category.id),
-      )
-    ).scalars().all()
-    categories: dict[str, Category] = {}
+  ) -> dict[tuple[str, ...], Category]:
+    paths = {self._category_path(product) for product, _ in importable}
+    prefixes = {path[:depth] for path in paths for depth in range(1, len(path) + 1)}
+    names = {path[-1] for path in prefixes}
+    path_keys = {path: hashlib.sha256("/".join(path).encode()).hexdigest() for path in prefixes}
+    existing = (await self.session.scalars(
+      select(Category).options(raiseload("*")).where(or_(
+        Category.source_path_key.in_(list(path_keys.values())),
+        Category.source_path_key.is_(None) & Category.name.in_(names),
+      )).order_by(Category.id)
+    )).all()
+    by_key = {category.source_path_key: category for category in existing if category.source_path_key}
+    legacy = {}
     for category in existing:
-      categories.setdefault(category.name, category)
-    for name in names - categories.keys():
-      categories[name] = Category(name=name)
-      self.session.add(categories[name])
-    await self.session.flush()
+      if category.source_path_key is None:
+        legacy.setdefault((category.parent_id, category.name), category)
+    categories = {}
+    for depth in sorted({len(path) for path in prefixes}):
+      for path in sorted(path for path in prefixes if len(path) == depth):
+        parent_id = categories[path[:-1]].id if depth > 1 else None
+        category = by_key.get(path_keys[path]) or legacy.get((parent_id, path[-1]))
+        if category is None:
+          category = Category(name=path[-1], parent_id=parent_id)
+          self.session.add(category)
+        category.source_path_key = path_keys[path]
+        categories[path] = category
+      await self.session.flush()
     return categories
 
   async def _load_products(
     self,
     importable: Sequence[tuple[Mapping[str, Any], list[Mapping[str, Any]]]],
-    categories: Mapping[str, Category],
+    categories: Mapping[tuple[str, ...], Category],
   ) -> list[tuple[Product, list[Mapping[str, Any]]]]:
     existing = await self._identity_candidates(Product, [data for data, _ in importable])
     products = {}
@@ -186,7 +201,7 @@ class MoySkladImportService:
         self.session.add(product)
         existing.append(product)
       product.uuid = product_uuid
-      product.category_id = categories[self._category_name(data)].id
+      product.category_id = categories[self._category_path(data)].id
       product.sku = self._optional_text(data.get("article"))
       product.name = self._text(data, "name")
       product.description = self._optional_text(data.get("description"))
@@ -442,11 +457,11 @@ class MoySkladImportService:
       raise MoySkladImportError("Invalid quantity")
     return result
 
-  def _category_name(self, data: Mapping[str, Any]) -> str:
-    name = self._text(data, "pathName").rsplit("/", 1)[-1].strip()
-    if not name:
+  def _category_path(self, data: Mapping[str, Any]) -> tuple[str, ...]:
+    path = tuple(part.strip() for part in self._text(data, "pathName").split("/"))
+    if not all(path):
       raise MoySkladImportError("Invalid pathName")
-    return name
+    return path
 
   def _uuid(self, value: Any, field: str) -> uuid.UUID:
     try:

@@ -2,7 +2,7 @@ import uuid
 from decimal import Decimal, ROUND_HALF_UP
 
 from fastapi import APIRouter, Depends, Header
-from sqlalchemy import select
+from sqlalchemy import String, cast, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
@@ -14,6 +14,7 @@ from src.models import AttributeOption, Offer, Payment, ProductAttribute, Produc
 
 Product = ProductVariant
 PropertyOption = AttributeOption
+from src.models.purchase import PurchaseSubmission
 from src.models.payment import PaymentStatus as ProviderPaymentStatus
 from src.models.delivery import DeliveryShipment
 from src.schemas.contact import normalize_contact_info
@@ -369,7 +370,9 @@ def _serialize_purchase(
   payment = payments_by_id.get(purchase.payment_id) if purchase.payment_id is not None else None
 
   def serialize_product(product_id: int, product: Product) -> dict:
-    offer = _primary_offer(product)
+    offer = product.offer
+    if offer is None:
+      raise JSRError("bad_request", message=f"Offer not found for product {product_id}")
     return {
       "id": offer.id,
       "sku": product.sku,
@@ -377,7 +380,7 @@ def _serialize_purchase(
       "price": Decimal(purchase.price_snapshot[str(product_id)]["unit"]) if purchase.price_snapshot else offer.amount,
       "quantity": {
         "value": purchase.product_quantities.get(str(product_id), 0),
-        "max": int(offer.quantity),
+        "max": max(0, int(offer.quantity)) if offer.is_active else 0,
       },
       "properties": [
         {
@@ -405,6 +408,7 @@ def _serialize_purchase(
     ],
     "contact_info": contact_info,
     "delivery": purchase.delivery,
+    "comment": purchase.comment,
     "payment": _serialize_payment(payment),
     "status": purchase.status.value,
     "created_ts": purchase.created_ts,
@@ -634,6 +638,7 @@ async def create_purchase(
     quantity=sum(item.quantity.value for item in payload.items),
     contact_info=contact_info,
     delivery=await delivery_selection(session, payload.delivery),
+    comment=payload.comment,
     final_price=final_price,
     purchase_uuid=str(idempotency_key) if idempotency_key else None,
   )
@@ -664,8 +669,19 @@ async def create_purchase(
 
 @router.get("/", response_model=PurchasesResponse, status_code=200, dependencies=[Depends(staff)])
 async def get_purchases(session: AsyncSession = Depends(get_db)) -> dict[str, list[dict]]:
+  completed_in_warehouse = select(PurchaseSubmission.id).where(
+    PurchaseSubmission.purchase_id == Purchase.id,
+    PurchaseSubmission.warehouse_state.in_(('собран', 'отгружен')),
+  ).exists()
+  successful_payment = select(Payment.id).where(
+    Payment.status == ProviderPaymentStatus.SUCCEEDED.value,
+    or_(Payment.id == Purchase.payment_id,
+      Payment.payment_metadata['purchase_uuid'].as_string() == Purchase.uuid,
+      Payment.payment_metadata['purchase_id'].as_string() == cast(Purchase.id, String)),
+  ).exists()
   result = await session.execute(
     select(Purchase)
+    .where(~completed_in_warehouse | successful_payment | Purchase.payment_id.is_(None))
     .options(selectinload(Purchase.payment))
     .order_by(Purchase.created.desc(), Purchase.id.desc())
   )

@@ -34,6 +34,14 @@ STOCK_ATTRIBUTE_NAMES = {
 }
 
 
+def category_tree(seed, *, ancestors=False):
+  """Select starting categories and every reachable ancestor or descendant."""
+  tree = select(Category.id, Category.parent_id).where(Category.id.in_(seed)).cte(recursive=True)
+  edge = Category.id == tree.c.parent_id if ancestors else Category.parent_id == tree.c.id
+  tree = tree.union(select(Category.id, Category.parent_id).join(tree, edge))
+  return select(tree.c.id)
+
+
 class ProductService:
   server_settings = ServerSettings
 
@@ -122,10 +130,10 @@ class ProductService:
     conditions = []
     if "archived" in filters:
       conditions.append(Product.archived.is_(bool(filters["archived"])))
-    conditions.extend(self._product_search_conditions(search))
-
-    count_query = select(func.count(Product.id)).where(*conditions)
-    total_items = int(await self.session.scalar(count_query) or 0)
+    conditions, matched_count = await self._reusable_search_conditions(search, conditions)
+    total_items = matched_count
+    if total_items is None:
+      total_items = int(await self.session.scalar(select(func.count(Product.id)).where(*conditions)) or 0)
     total_pages = max(1, (total_items + resolved_page_size - 1) // resolved_page_size)
 
     query = (
@@ -162,7 +170,7 @@ class ProductService:
 
   @staticmethod
   def _product_search_conditions(search: str | None) -> list[Any]:
-    terms = [term for term in (search or "").lower().split() if term]
+    terms = dict.fromkeys((search or "").lower().split())
     conditions = []
     for term in terms:
       pattern = f"%{term}%"
@@ -170,22 +178,35 @@ class ProductService:
         func.lower(AttributeOption.value).like(pattern),
         func.lower(AttributeOption.label).like(pattern),
       )
-      variant_match = or_(
+      matching_options = select(AttributeOption.id).where(option_match)
+      attribute_variants = select(ProductAttribute.variant_id).where(ProductAttribute.option_id.in_(matching_options))
+      matching_variants = select(ProductVariant.product_id).where(or_(
         func.lower(ProductVariant.name).like(pattern),
         func.lower(ProductVariant.sku).like(pattern),
         func.lower(ProductVariant.code).like(pattern),
         func.lower(ProductVariant.external_code).like(pattern),
-        ProductVariant.attributes.any(ProductAttribute.option.has(option_match)),
-      )
+        ProductVariant.id.in_(attribute_variants),
+      )).correlate(None)
       conditions.append(or_(
         func.lower(Product.name).like(pattern),
         func.lower(Product.sku).like(pattern),
         func.lower(Product.code).like(pattern),
         func.lower(Product.external_code).like(pattern),
         func.lower(Product.description).like(pattern),
-        Product.variants.any(variant_match),
+        Product.id.in_(matching_variants),
       ))
     return conditions
+
+  async def _reusable_search_conditions(self, search, base_conditions):
+    conditions = [*base_conditions, *self._product_search_conditions(search)]
+    if not search or not search.strip():
+      return conditions, None
+    # Reuse small result sets across counts/facets without an unbounded IN list.
+    limit = 500
+    ids = (await self.session.scalars(select(Product.id).where(*conditions).limit(limit + 1))).all()
+    if len(ids) > limit:
+      return conditions, None
+    return [Product.id.in_(ids)], len(ids)
 
   @staticmethod
   def _apply_product_sort(query, sort_by: str | None, sort_direction: str):
@@ -230,18 +251,29 @@ class ProductService:
       raise JSRError('not_found', message=f'Product[{id}] is not available!')
     return item
 
-  async def _get_stock(self, page: int, page_size: int | None = None, **filters) -> dict[str, Any]:
+  async def _get_stock(self, page: int, page_size: int | None = None, search: str | None = None, **filters) -> dict[str, Any]:
     limit = self._pagination(page, page_size)
     normalized_filters = self._normalize_stock_filters(filters)
     variant_condition = self._stock_variant_condition(normalized_filters)
+    color_keys = (
+      select(ProductVariant.product_id, func.min(AttributeOption.value_sort_key).label("color_key"))
+      .join(ProductAttribute, ProductAttribute.variant_id == ProductVariant.id)
+      .join(AttributeOption, AttributeOption.id == ProductAttribute.option_id)
+      .join(Attribute, Attribute.id == AttributeOption.attribute_id)
+      .where(Attribute.name == STOCK_ATTRIBUTE_NAMES["color"], variant_condition)
+      .group_by(ProductVariant.product_id)
+      .subquery()
+    )
 
     query = (
       select(Product)
       .where(
         Product.archived.is_(False),
         Product.variants.any(variant_condition),
+        *self._product_search_conditions(search),
       )
-      .order_by(Product.name, Product.id)
+      .outerjoin(color_keys, color_keys.c.product_id == Product.id)
+      .order_by(func.coalesce(color_keys.c.color_key, b'1'), Product.name, Product.id)
       .offset(page * limit)
       .limit(limit + 1)
       .options(
@@ -258,14 +290,17 @@ class ProductService:
     )
     categories = normalized_filters.get("category", [])
     if categories:
-      query = query.where(Product.category_id.in_(categories))
+      query = query.where(Product.category_id.in_(category_tree(categories)))
 
     products = (await self.session.execute(query)).scalars().all()
     return await self._response(products, page, limit, public=True, page_size=limit)
 
-  async def _get_stock_availability(self, **filters) -> dict[str, Any]:
+  async def _get_stock_availability(self, search: str | None = None, **filters) -> dict[str, Any]:
     normalized_filters = self._normalize_stock_filters(filters)
     available: dict[str, list[str]] = {}
+    search_conditions, matched_count = await self._reusable_search_conditions(search, [Product.archived.is_(False)])
+    if matched_count == 0:
+      return {"available": {name: [] for name in ("category", *STOCK_ATTRIBUTE_NAMES)}, "k9_category_ids": []}
 
     for filter_name in ("category", *STOCK_ATTRIBUTE_NAMES):
       excluded = {filter_name}
@@ -273,13 +308,13 @@ class ProductService:
         excluded.update({"cuts", "form"})
       variant_condition = self._stock_variant_condition(normalized_filters, excluded)
       product_conditions = [
-        Product.archived.is_(False),
+        *search_conditions,
         ProductVariant.archived.is_(False),
         variant_condition,
       ]
       categories = normalized_filters.get("category", [])
       if categories and "category" not in excluded:
-        product_conditions.append(Product.category_id.in_(categories))
+        product_conditions.append(Product.category_id.in_(category_tree(categories)))
 
       if filter_name == "category":
         query = (
@@ -289,7 +324,7 @@ class ProductService:
           .distinct()
           .order_by(Product.category_id)
         )
-        available[filter_name] = [str(value) for value in (await self.session.scalars(query)).all()]
+        available[filter_name] = [str(value) for value in (await self.session.scalars(category_tree(query, ancestors=True))).all()]
         continue
 
       attribute_name = STOCK_ATTRIBUTE_NAMES[filter_name]
@@ -314,11 +349,12 @@ class ProductService:
         ProductVariant.archived.is_(False),
         ProductVariant.offer.has(Offer.is_active.is_(True)),
         k9_condition,
+        *search_conditions,
       )
       .distinct()
       .order_by(Product.category_id)
     )
-    k9_category_ids = [str(value) for value in (await self.session.scalars(k9_categories_query)).all()]
+    k9_category_ids = [str(value) for value in (await self.session.scalars(category_tree(k9_categories_query, ancestors=True))).all()]
     return {"available": available, "k9_category_ids": k9_category_ids}
 
   @staticmethod
@@ -385,14 +421,16 @@ class ProductService:
     categories = await self.session.execute(
       select(
         Category,
-        ~Category.products.any(),
-        Category.products.any(Product.archived.is_(False)),
+        ~Category.products.any() & ~Category.children.any(),
+        Category.id.in_(category_tree(select(Product.category_id).where(Product.archived.is_(False)), ancestors=True)),
       ).options(raiseload("*"))
     )
     return dict(
       attributes=[attribute.json for attribute in attributes],
       categories=[
-        dict(category.json, has_unarchived_products=has_unarchived, **({"empty": True} if empty else {}))
+        dict(category.json, has_unarchived_products=has_unarchived,
+          is_legacy_root=category.parent_id is None and category.source_path_key is None,
+          **({"empty": True} if empty else {}))
         for category, empty, has_unarchived in categories
       ],
     )
@@ -461,6 +499,10 @@ class ProductService:
         for variant in variants
         if not variant.archived and variant.offer is not None and variant.offer.is_active
       ]
+      variants.sort(key=lambda variant: min((
+        link.option.value_sort_key for link in variant.attributes
+        if link.option.attribute.name == STOCK_ATTRIBUTE_NAMES["color"]
+      ), default=b'1'))
       if not variants:
         return None
 

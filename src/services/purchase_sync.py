@@ -85,6 +85,7 @@ def build_order_payload(purchase: Purchase, products_by_id: dict) -> dict:
       f'Статус сайта: {purchase.status.value}',
       *discounts,
       *[f'{key}: {contact[key]}' for key in ('name', 'phone', 'email', 'username') if contact.get(key)],
+      *(['Комментарий покупателя:', *('  ' + line for line in purchase.comment.splitlines())] if purchase.comment else []),
     ]),
   }
   for field, entity, value in (

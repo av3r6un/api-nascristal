@@ -9,6 +9,8 @@ from sqlalchemy import Boolean, Double, Integer, String, Uuid, Text, ForeignKey,
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .base import Base
+from sqlalchemy import LargeBinary, event
+from src.core.color_sort import color_sort_key
 
 
 class Product(Base):
@@ -132,6 +134,7 @@ class AttributeOption(Base):
   id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
   attribute_id: Mapped[int] = mapped_column(Integer, ForeignKey('attributes.id'), nullable=False)
   value: Mapped[str] = mapped_column(String(255), nullable=False)
+  value_sort_key: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
   label: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
   attribute: Mapped[Attribute] = relationship('Attribute', back_populates='options', lazy='selectin')
@@ -146,8 +149,17 @@ class AttributeOption(Base):
     return dict(id=self.id, attribute_id=self.attribute_id, value=self.value, label=self.label)
   
 
+@event.listens_for(AttributeOption, "before_insert")
+@event.listens_for(AttributeOption, "before_update")
+def _set_option_sort_key(mapper, connection, option):
+  option.value_sort_key = color_sort_key(option.value)
+
+
 class Category(Base):
   __tablename__ = "categories"
+  parent_id: Mapped[int | None] = mapped_column(ForeignKey("categories.id"), index=True)
+  source_path_key: Mapped[str | None] = mapped_column(String(64), unique=True)
+  children: Mapped[List[Category]] = relationship("Category", viewonly=True)
   
   id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
   name: Mapped[str] = mapped_column(String(50), nullable=False)
@@ -157,6 +169,6 @@ class Category(Base):
   
   @property
   def json(self):
-    return dict(id=self.id, name=self.name, sort_order=self.sort_order)
+    return dict(id=self.id, name=self.name, sort_order=self.sort_order, parent_id=self.parent_id)
   
 

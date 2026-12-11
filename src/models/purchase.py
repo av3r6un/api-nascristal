@@ -2,7 +2,7 @@ import enum
 import uuid
 from decimal import Decimal
 
-from sqlalchemy import Enum, ForeignKey, Integer, JSON, Numeric, String, Uuid
+from sqlalchemy import Enum, ForeignKey, Integer, JSON, Numeric, String, Text, Uuid
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from uuid import UUID
 
@@ -27,6 +27,7 @@ class Purchase(Base):
   product_quantities: Mapped[dict[str, int]] = mapped_column(JSON, nullable=False, default=dict)
   quantity: Mapped[int] = mapped_column(Integer, nullable=False)
   contact_info: Mapped[dict] = mapped_column(JSON, nullable=False)
+  comment: Mapped[str | None] = mapped_column(Text, nullable=True)
   delivery: Mapped[dict | None] = mapped_column(JSON, nullable=True)
   final_price: Mapped[Decimal] = mapped_column(Numeric(14, 2), nullable=False)
   price_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
@@ -50,6 +51,7 @@ class Purchase(Base):
     purchase_uuid: str | None = None,
     status: PurchaseStatus | str = PurchaseStatus.CREATED,
     delivery: dict | None = None,
+    comment: str | None = None,
     **kwargs,
   ) -> None:
     self.uuid = purchase_uuid or str(uuid.uuid4())
@@ -59,6 +61,7 @@ class Purchase(Base):
     self.product_quantities = product_quantities
     self.quantity = quantity
     self.contact_info = contact_info
+    self.comment = (comment or '').strip() or None
     self.delivery = delivery
     self.final_price = final_price
     self.status = self._coerce_status(status)
@@ -82,6 +85,7 @@ class Purchase(Base):
 class PurchaseSubmission(Base):
   id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
   uuid: Mapped[UUID] = mapped_column(Uuid, nullable=False, unique=True)
+  warehouse_state: Mapped[str | None] = mapped_column(String(255), nullable=True)
   order_id: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
   purchase_id: Mapped[int] = mapped_column(Integer, ForeignKey('purchases.id'), nullable=False, unique=True)
 

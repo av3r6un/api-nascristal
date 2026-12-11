@@ -1,15 +1,18 @@
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
-from uuid import UUID
+from uuid import UUID, uuid4
 from urllib.parse import parse_qsl, urlsplit
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
+from sqlalchemy.orm import aliased
 
 from src.core.config import settings
 from src.core.database import session_maker
-from src.models import Offer, Product, ProductVariant
+from src.models import Category, Offer, Product, ProductVariant
+from src.models import Payment, Purchase, PurchaseStatus, PurchaseSubmission
 from src.models.sync import SyncTask
+from src.services.moysklad_webhook import save_sync_task
 from src.schemas.moysklad_webhook import MoyskladStockWebhook
 from src.services.moysklad_client import MoySkladClient, MoySkladError
 from src.services.moysklad_discounts import reconcile_discounts
@@ -18,7 +21,7 @@ from src.services.moysklad_import import MoySkladImportError, MoySkladImportServ
 
 logger = logging.getLogger('uvicorn.error')
 CATALOG_TYPES = ('product', 'variant')
-SYNC_TYPES = (*CATALOG_TYPES, 'stock')
+SYNC_TYPES = (*CATALOG_TYPES, 'stock', 'customerorder')
 MOSCOW = timezone(timedelta(hours=3))
 
 
@@ -77,6 +80,24 @@ class MoySkladSyncService:
         # The full report omits positions that have never participated in operations.
         variant['quantity'] = quantities.get(variant['id'], 0)
     await MoySkladImportService(self.session).sync_product(product, variants, complete=entity_type == 'product')
+
+  async def sync_order(self, order_id: UUID):
+    submission = await self.session.scalar(select(PurchaseSubmission).where(
+      PurchaseSubmission.order_id == str(order_id),
+    ).with_for_update())
+    if submission is None:
+      return
+    try:
+      order = await self.client.get(f'/entity/customerorder/{order_id}', expand='state')
+    except MoySkladError as exc:
+      if exc.status_code != 404:
+        raise
+      submission.warehouse_state = ''
+      return
+    if UUID(order['id']) != order_id:
+      raise MoySkladImportError('Unexpected customer order response')
+    state = order.get('state')
+    submission.warehouse_state = state['name'].strip().casefold().replace('ё', 'е') if state else ''
 
   async def sync_stock(self, payload: dict | None = None):
     params = dict(stockType='stock')
@@ -155,7 +176,9 @@ async def process_sync_tasks(sessions=session_maker):
       try:
         async with sessions() as session:
           service = MoySkladSyncService(session, client)
-          if task.entity_type == 'stock':
+          if task.entity_type == 'customerorder':
+            await service.sync_order(task.entity_uuid)
+          elif task.entity_type == 'stock':
             await service.sync_stock(task.payload)
           else:
             await service.sync_entity(task.entity_type, task.entity_uuid)
@@ -174,10 +197,43 @@ async def process_sync_tasks(sessions=session_maker):
           task.entity_uuid, type(exc).__name__, detail)
 
 
+async def remove_empty_legacy_category_duplicates(session):
+  nested = aliased(Category)
+  ids = (await session.scalars(
+    select(Category.id).where(
+      Category.parent_id.is_(None), Category.source_path_key.is_(None),
+      ~Category.products.any(), ~Category.children.any(),
+      select(nested.id).where(
+        nested.parent_id.is_not(None), nested.source_path_key.is_not(None),
+        nested.name == Category.name,
+      ).exists(),
+    ).with_for_update()
+  )).all()
+  if not ids:
+    return 0
+  result = await session.execute(delete(Category).where(Category.id.in_(ids), ~Category.products.any())
+    .execution_options(synchronize_session=False))
+  return result.rowcount
+
+
 async def reconcile_stock(sessions=session_maker):
   async with MoySkladClient() as client, sessions() as session:
     await MoySkladSyncService(session, client).sync_stock()
     await session.commit()
+    removed = await remove_empty_legacy_category_duplicates(session)
+    await session.commit()
+    if removed:
+      logger.info('Removed %d empty legacy category duplicates', removed)
+
+
+async def queue_unchecked_orders(session):
+  order_ids = await session.scalars(select(PurchaseSubmission.order_id)
+    .join(Purchase, Purchase.id == PurchaseSubmission.purchase_id)
+    .where(PurchaseSubmission.warehouse_state.is_(None),
+      (Purchase.status == PurchaseStatus.AWAITING_PAYMENT) | Purchase.payment.has(Payment.status == 'canceled')))
+  for order_id in order_ids:
+    await save_sync_task(session, dict(entity_type='customerorder', entity_uuid=UUID(order_id),
+      action='UPDATE', request_id=uuid4(), payload={}))
 
 
 async def run_moysklad_sync():
@@ -193,6 +249,7 @@ async def run_moysklad_sync():
           await session.execute(update(SyncTask).where(
             SyncTask.status == 'processing', SyncTask.entity_type.in_(SYNC_TYPES),
           ).values(status='pending'))
+          await queue_unchecked_orders(session)
           await session.commit()
         recovering = False
       now = datetime.now(MOSCOW)

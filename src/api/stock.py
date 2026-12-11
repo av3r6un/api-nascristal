@@ -47,6 +47,7 @@ async def get_stock(
   request: Request,
   page_index: int = Query(default=0, ge=0),
   page_size: int | None = Query(default=None, ge=1, le=100),
+  search: str | None = Query(default=None, max_length=200),
   category: StockQuery = None,
   fixation: StockQuery = None,
   cuts: StockQuery = None,
@@ -59,6 +60,7 @@ async def get_stock(
     session,
     page_index,
     page_size=page_size,
+    search=search,
     **_stock_filters(request),
   )
 
@@ -66,6 +68,7 @@ async def get_stock(
 @router.get('/availability', response_model=StockAvailabilityResponse)
 async def get_stock_availability(
   request: Request,
+  search: str | None = Query(default=None, max_length=200),
   category: StockQuery = None,
   fixation: StockQuery = None,
   cuts: StockQuery = None,
@@ -74,4 +77,4 @@ async def get_stock_availability(
   form: StockQuery = None,
   session: AsyncSession = Depends(get_db),
 ) -> StockAvailabilityResponse:
-  return await ProductService.get_stock_availability(session, **_stock_filters(request))
+  return await ProductService.get_stock_availability(session, search=search, **_stock_filters(request))

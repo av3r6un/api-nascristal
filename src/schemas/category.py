@@ -3,6 +3,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 class CategoryItem(BaseModel):
   id: int
+  parent_id: int | None = None
   name: str
   sort_order: int
 
