@@ -369,7 +369,9 @@ def _serialize_purchase(
   payment = payments_by_id.get(purchase.payment_id) if purchase.payment_id is not None else None
 
   def serialize_product(product_id: int, product: Product) -> dict:
-    offer = _primary_offer(product)
+    offer = product.offer
+    if offer is None:
+      raise JSRError("bad_request", message=f"Offer not found for product {product_id}")
     return {
       "id": offer.id,
       "sku": product.sku,
@@ -377,7 +379,7 @@ def _serialize_purchase(
       "price": Decimal(purchase.price_snapshot[str(product_id)]["unit"]) if purchase.price_snapshot else offer.amount,
       "quantity": {
         "value": purchase.product_quantities.get(str(product_id), 0),
-        "max": int(offer.quantity),
+        "max": max(0, int(offer.quantity)) if offer.is_active else 0,
       },
       "properties": [
         {
@@ -405,6 +407,7 @@ def _serialize_purchase(
     ],
     "contact_info": contact_info,
     "delivery": purchase.delivery,
+    "comment": purchase.comment,
     "payment": _serialize_payment(payment),
     "status": purchase.status.value,
     "created_ts": purchase.created_ts,
@@ -634,6 +637,7 @@ async def create_purchase(
     quantity=sum(item.quantity.value for item in payload.items),
     contact_info=contact_info,
     delivery=await delivery_selection(session, payload.delivery),
+    comment=payload.comment,
     final_price=final_price,
     purchase_uuid=str(idempotency_key) if idempotency_key else None,
   )

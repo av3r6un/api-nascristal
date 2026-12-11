@@ -26,6 +26,7 @@ class PurchaseCustomer(BaseModel):
 
 
 class PurchaseCreateRequest(BaseModel):
+  comment: str | None = None
   customer: PurchaseCustomer
   items: list[PurchaseCreateItem] = Field(min_length=1)
   price: Decimal = Field(ge=0, decimal_places=2)
@@ -94,6 +95,7 @@ class PurchaseItem(BaseModel):
 
 
 class PurchaseResponse(PurchaseItem):
+  comment: str | None = None
   delivery_editable: bool = True
   delivery_update_status: str | None = None
   delivery_status: dict | None = None

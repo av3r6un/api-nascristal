@@ -39,8 +39,10 @@ async def delivery_selection(session, value):
   if value is None:
     return None
   if value.module == 'yandex_courier':
-    if value.data.keys() - {'recipient'}:
+    if value.data.keys() - {'recipient', 'yandex_self_check'}:
       raise JSRError('bad_request', message='Unsupported manual delivery details')
+    if not isinstance(value.data.get('yandex_self_check', False), bool):
+      raise JSRError('bad_request', message='yandex_self_check must be a boolean')
   else:
     module = definition(value.module)
     row = await session.get(IntegrationConfig, value.module)

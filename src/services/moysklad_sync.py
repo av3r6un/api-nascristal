@@ -4,11 +4,12 @@ from datetime import datetime, timedelta, timezone
 from uuid import UUID
 from urllib.parse import parse_qsl, urlsplit
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
+from sqlalchemy.orm import aliased
 
 from src.core.config import settings
 from src.core.database import session_maker
-from src.models import Offer, Product, ProductVariant
+from src.models import Category, Offer, Product, ProductVariant
 from src.models.sync import SyncTask
 from src.schemas.moysklad_webhook import MoyskladStockWebhook
 from src.services.moysklad_client import MoySkladClient, MoySkladError
@@ -174,10 +175,33 @@ async def process_sync_tasks(sessions=session_maker):
           task.entity_uuid, type(exc).__name__, detail)
 
 
+async def remove_empty_legacy_category_duplicates(session):
+  nested = aliased(Category)
+  ids = (await session.scalars(
+    select(Category.id).where(
+      Category.parent_id.is_(None), Category.source_path_key.is_(None),
+      ~Category.products.any(), ~Category.children.any(),
+      select(nested.id).where(
+        nested.parent_id.is_not(None), nested.source_path_key.is_not(None),
+        nested.name == Category.name,
+      ).exists(),
+    ).with_for_update()
+  )).all()
+  if not ids:
+    return 0
+  result = await session.execute(delete(Category).where(Category.id.in_(ids), ~Category.products.any())
+    .execution_options(synchronize_session=False))
+  return result.rowcount
+
+
 async def reconcile_stock(sessions=session_maker):
   async with MoySkladClient() as client, sessions() as session:
     await MoySkladSyncService(session, client).sync_stock()
     await session.commit()
+    removed = await remove_empty_legacy_category_duplicates(session)
+    await session.commit()
+    if removed:
+      logger.info('Removed %d empty legacy category duplicates', removed)
 
 
 async def run_moysklad_sync():

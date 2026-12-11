@@ -66,7 +66,7 @@ async def patch_categories(
 async def delete_category(id: int, request: Request, session: AsyncSession = Depends(get_db)) -> None:
   query = (
     delete(Category)
-    .where(Category.id == id, ~Category.products.any())
+    .where(Category.id == id, ~Category.products.any(), ~Category.children.any())
     .execution_options(synchronize_session=False)
   )
   try:
