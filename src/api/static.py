@@ -1,5 +1,6 @@
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from sqlalchemy.orm import raiseload
 from fastapi import APIRouter, Depends, Request
 
 from src.core.change_logging import record_change
@@ -20,6 +21,7 @@ async def fetch_pages(locale: str, request: Request, session: AsyncSession = Dep
 
   query = (
     select(StaticPage, StaticPagesTranslation)
+    .options(raiseload("*"))
     .join(StaticPagesTranslation, StaticPagesTranslation.page_id == StaticPage.id)
     .where(StaticPagesTranslation.locale == locale)
     .where(StaticPage.status == PageStatus.PUBLISHED)
@@ -81,8 +83,14 @@ async def save_page(payload: StaticPageRequest, request: Request, session: Async
 
 @router.get('/{slug}/{locale}', response_model=StaticPageResponse)
 async def get_page(slug: str, locale: str, session: AsyncSession = Depends(get_db)) -> dict:
-  page = await StaticPage.first(session, slug=slug, status=PageStatus.PUBLISHED)
-  if not page: raise JSRError('not_found')
-  translated_page = await StaticPagesTranslation.first(session, page_id=page.id, locale=locale)
-  if not translated_page: raise JSRError('not_found')
+  row = (await session.execute(
+    select(StaticPage, StaticPagesTranslation)
+    .join(StaticPage.translations)
+    .options(raiseload("*"))
+    .where(StaticPage.slug == slug, StaticPage.status == PageStatus.PUBLISHED,
+           StaticPagesTranslation.locale == locale)
+    .limit(1)
+  )).first()
+  if not row: raise JSRError('not_found')
+  page, translated_page = row
   return translated_page.json | page.json

@@ -2,6 +2,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
 from sqlalchemy import select
+from sqlalchemy.orm import joinedload, raiseload
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.database import get_db
@@ -9,7 +10,7 @@ from src.schemas import AdminProductsResponse, ProductStatsResponse, ProductsAtt
 from src.services import ProductService
 from src.services.moysklad_client import MoySkladClient
 from src.services.product_image_upload import ProductImageUploadError, ProductImageUploadService
-from src.models import ProductVariant
+from src.models import Product, ProductVariant
 from src.exceptions import JSRError
 
 
@@ -61,7 +62,10 @@ async def upload_variant_image(
 ) -> dict[str, str]:
   if not getattr(request.state, "user_uid", None):
     raise JSRError('unauthorized')
-  variant = await session.scalar(select(ProductVariant).where(ProductVariant.id == variant_id))
+  variant = await session.scalar(
+    select(ProductVariant).where(ProductVariant.id == variant_id)
+    .options(raiseload("*"), joinedload(ProductVariant.product).joinedload(Product.category))
+  )
   if variant is None:
     raise JSRError('not_found', message=f'ProductVariant[{variant_id}] is not found')
   if not file.content_type:

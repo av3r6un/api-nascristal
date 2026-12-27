@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import raiseload
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.change_logging import record_change
@@ -16,7 +17,7 @@ router = APIRouter(prefix="/api", tags=["categories"])
 
 
 async def _fetch_categories(session: AsyncSession) -> list[Category]:
-  query = select(Category).order_by(Category.sort_order.asc(), Category.id.asc())
+  query = select(Category).options(raiseload("*")).order_by(Category.sort_order.asc(), Category.id.asc())
   result = await session.execute(query)
   return result.scalars().all()
 
@@ -34,7 +35,7 @@ async def patch_categories(
   session: AsyncSession = Depends(get_db),
 ) -> dict[str, list[dict]]:
   requested_ids = [item.id for item in payload.items]
-  result = await session.execute(select(Category).where(Category.id.in_(requested_ids)))
+  result = await session.execute(select(Category).options(raiseload("*")).where(Category.id.in_(requested_ids)))
   categories_by_id = {category.id: category for category in result.scalars().all()}
 
   missing_ids = sorted(set(requested_ids) - set(categories_by_id))
