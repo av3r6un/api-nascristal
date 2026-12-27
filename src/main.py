@@ -1,29 +1,34 @@
-import json
 import asyncio
+import json
 import logging
 from contextlib import asynccontextmanager, suppress
 from time import perf_counter
 from typing import Any
 from urllib.parse import parse_qsl, urlencode
 
-from starlette.responses import Response
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.responses import Response
 
-from src.core.action_logging import WebhookAccessFilter, get_actions_logger
-from src.core.database import session_maker
-from src.core.config import settings
-from src.services.moysklad_client import MoySkladClient
-from src.services.moysklad_webhook_registration import manage_webhooks, registration_lock
-from src.services.moysklad_sync import run_moysklad_sync
-from src.exceptions import JSRError
-from src.utils.auth import extract_bearer_token, user_from_token
 from src.api import routers
+from src.core.action_logging import WebhookAccessFilter, get_actions_logger
+from src.core.config import settings
+from src.core.database import session_maker
+from src.exceptions import JSRError
 from src.exceptions.base import BaseError
+from src.schemas import AdminProductsResponse, ProductResponse, ProductsAttributesResponse, ProductsResponse, PurchasesResponse
 from src.services import ServerSettings
 from src.services.cdek import run_cdek_sync
 from src.services.cdek_client import CdekError
+from src.services.moysklad_client import MoySkladClient
+from src.services.moysklad_sync import run_moysklad_sync
+from src.services.moysklad_webhook_registration import (
+  manage_webhooks,
+  registration_lock,
+)
+from src.utils.auth import extract_bearer_token, user_from_token
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -38,7 +43,7 @@ async def lifespan(app: FastAPI):
         result = await manage_webhooks(client, 'startup')
       logger.info('MoySklad webhooks: enabled=%d/%d created=%d updated=%d',
         result['enabled'], result['expected'], result['created'], result['updated'])
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
       logger.warning('MoySklad webhook registration failed (%s)', type(exc).__name__)
   else:
     logger.warning('MoySklad webhook registration skipped: token or webhook URL not configured')
@@ -58,6 +63,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="nascrystal API", version="0.1.0", lifespan=lifespan)
 _SUCCESS_WRAP_EXCLUDED_PATHS = {"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"}
+# FastAPI already encoded these response models. None can contain an outer success envelope.
+_PLAIN_JSON_MODELS = (AdminProductsResponse, ProductsResponse, ProductResponse, ProductsAttributesResponse, PurchasesResponse)
 SECURED = '/api'
 ACTION_LOGGING_PREFIXES = ("/api",)
 actions_logger = get_actions_logger()
@@ -208,9 +215,19 @@ async def success_response_wrapper(request: Request, call_next):
   if response.status_code != 200 or "application/json" not in content_type:
     return response
 
-  body_bytes = b""
-  async for chunk in response.body_iterator:
-    body_bytes += chunk
+  body_bytes = b"".join([chunk async for chunk in response.body_iterator])
+
+  route = request.scope.get("route")
+  if body_bytes and getattr(route, "response_model", None) in _PLAIN_JSON_MODELS:
+    # Avoid building a second full Python object graph for catalog and order lists.
+    wrapped = Response(
+      content=b"".join((b'{"status":"success","body":', body_bytes, b'}')),
+      media_type="application/json",
+    )
+    for key, value in response.headers.items():
+      if key.lower() not in {"content-length", "content-type"}:
+        wrapped.headers[key] = value
+    return wrapped
 
   if not body_bytes:
     payload = None

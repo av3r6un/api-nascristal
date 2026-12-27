@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, Header
 from sqlalchemy import String, cast, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, raiseload, selectinload
 
 from src.core.config import settings
 from src.core.database import get_db
@@ -56,16 +56,21 @@ def _contact_info(payload: PurchaseCreateRequest) -> dict:
   }
 
 
+def _checkout_loaders():
+  # Pricing needs the parent and attributes, but never sibling variants or other products.
+  return (
+    raiseload("*"),
+    joinedload(Product.product),
+    selectinload(Product.attributes).selectinload(ProductAttribute.option).joinedload(AttributeOption.attribute),
+    selectinload(Product.offer),
+  )
+
+
 async def _get_products_or_404(session: AsyncSession, product_ids: list[int]) -> list[Product]:
   unique_product_ids = list(dict.fromkeys(product_ids))
   query = (
     select(Product)
-    .options(
-      selectinload(Product.attributes)
-      .selectinload(ProductAttribute.option)
-      .selectinload(AttributeOption.attribute)
-    )
-    .options(selectinload(Product.offer))
+    .options(*_checkout_loaders())
     .where(Product.id.in_(unique_product_ids))
   )
   products = (await session.execute(query)).scalars().all()
@@ -81,12 +86,7 @@ async def _get_products_by_offer_ids_or_404(session: AsyncSession, offer_ids: li
   query = (
     select(Product)
     .join(Offer, Offer.variant_id == Product.id)
-    .options(
-      selectinload(Product.attributes)
-      .selectinload(ProductAttribute.option)
-      .selectinload(AttributeOption.attribute)
-    )
-    .options(selectinload(Product.offer))
+    .options(*_checkout_loaders())
     .where(Offer.id.in_(unique_offer_ids))
   )
   products = (await session.execute(query)).scalars().all()
@@ -330,8 +330,8 @@ async def _load_product_map(session: AsyncSession, product_ids: list[int]) -> di
 
   result = await session.execute(
     select(Product)
-    .options(selectinload(Product.offer))
-    .where(Product.id.in_(product_ids))
+    .options(raiseload("*"), joinedload(Product.offer))
+    .where(Product.id.in_(set(product_ids)))
   )
   return {product.id: product for product in result.scalars().all()}
 
@@ -346,8 +346,8 @@ async def _load_property_option_map(session: AsyncSession, property_eids: list[s
 
   result = await session.execute(
     select(PropertyOption)
-    .options(selectinload(PropertyOption.attribute))
-    .where(PropertyOption.id.in_(option_ids))
+    .options(raiseload("*"), joinedload(PropertyOption.attribute))
+    .where(PropertyOption.id.in_(set(option_ids)))
   )
   return {str(option.id): option for option in result.scalars().all()}
 
@@ -682,7 +682,12 @@ async def get_purchases(session: AsyncSession = Depends(get_db)) -> dict[str, li
   result = await session.execute(
     select(Purchase)
     .where(~completed_in_warehouse | successful_payment | Purchase.payment_id.is_(None))
-    .options(selectinload(Purchase.payment))
+    .options(selectinload(Purchase.payment).load_only(
+      Payment.id, Payment.uuid, Payment.provider, Payment.idempotency_key,
+      Payment.external_payment_id, Payment.status, Payment.amount_value,
+      Payment.currency, Payment.paid, Payment.confirmation_url, Payment.return_url,
+      Payment.created, Payment.updated,
+    ))
     .order_by(Purchase.created.desc(), Purchase.id.desc())
   )
   purchases = result.scalars().all()
@@ -698,7 +703,7 @@ async def get_purchases(session: AsyncSession = Depends(get_db)) -> dict[str, li
   ]
   products_by_id = await _load_product_map(session, product_ids)
   options_by_eid = await _load_property_option_map(session, property_eids)
-  payments_by_id = await _load_payment_map(session, [purchase.payment_id for purchase in purchases])
+  payments_by_id = {p.payment.id: p.payment for p in purchases if p.payment is not None}
   return {"items": [_serialize_purchase(purchase, products_by_id, options_by_eid, payments_by_id) for purchase in purchases]}
 
 

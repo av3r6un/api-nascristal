@@ -2,7 +2,7 @@ from typing import Any
 
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import raiseload, selectinload
+from sqlalchemy.orm import joinedload, load_only, raiseload, selectinload
 
 from src.core.config import settings
 from src.core.change_logging import record_change
@@ -104,7 +104,9 @@ class ProductService:
   async def patch_attribute_options(cls, session: AsyncSession, items, actor_uid: str | None = None) -> dict[str, Any]:
     service = cls(session)
     ids = [item.id for item in items]
-    options = (await session.execute(select(AttributeOption).where(AttributeOption.id.in_(ids)))).scalars().all()
+    options = (await session.scalars(
+      select(AttributeOption).options(raiseload("*")).where(AttributeOption.id.in_(ids))
+    )).all()
     options_by_id = {option.id: option for option in options}
     missing_ids = sorted(set(ids) - options_by_id.keys())
     if missing_ids:
@@ -139,28 +141,20 @@ class ProductService:
     query = (
       select(Product)
       .where(*conditions)
-      .options(
-        raiseload("*"),
-        selectinload(Product.category),
-        selectinload(Product.variants)
-          .selectinload(ProductVariant.attributes)
-          .selectinload(ProductAttribute.option)
-          .selectinload(AttributeOption.attribute),
-        selectinload(Product.variants).selectinload(ProductVariant.offer),
-      )
+      .options(*self._product_loaders())
     )
     query = self._apply_product_sort(query, sort_by, sort_direction)
     if limit is not None:
-      query = query.offset(page * limit).limit(limit + 1)
+      query = query.offset(page * limit).limit(limit)
     products = (await self.session.execute(query)).scalars().all()
     return await self._response(
       products,
       page,
-      limit,
-      public=False,
       page_size=resolved_page_size,
+      public=False,
       total_items=total_items,
       total_pages=total_pages,
+      has_next_page=limit is not None and page + 1 < total_pages,
     )
 
   async def _get_product_stats(self) -> dict[str, int | float]:
@@ -239,6 +233,25 @@ class ProductService:
     ordered_expression = expression.desc() if direction == "desc" else expression.asc()
     return query.order_by(ordered_expression, Product.id)
   
+  @staticmethod
+  def _product_loaders(variant_condition=None):
+    variants = Product.variants if variant_condition is None else Product.variants.and_(variant_condition)
+    return (
+      raiseload("*"),
+      load_only(Product.id, Product.uuid, Product.sku, Product.name, Product.description,
+                Product.archived, Product.category_id),
+      joinedload(Product.category),
+      selectinload(variants).load_only(
+        ProductVariant.id, ProductVariant.uuid, ProductVariant.product_id, ProductVariant.sku,
+        ProductVariant.name, ProductVariant.archived, ProductVariant.image_key,
+      ).options(
+        joinedload(ProductVariant.offer),
+        selectinload(ProductVariant.attributes)
+          .load_only(ProductAttribute.id, ProductAttribute.variant_id, ProductAttribute.option_id)
+          .selectinload(ProductAttribute.option).joinedload(AttributeOption.attribute),
+      ),
+    )
+
   async def _get_product(self, id: int) -> dict:
     product = await Product.first(
       self.session,
@@ -246,7 +259,7 @@ class ProductService:
       relationships=["category", "variants.attributes.option.attribute", "variants.offer"],
     )
     if not product: raise JSRError('not_found', message=f'Product[{id}] is not found!')
-    item = self._serialize(product, True, await self._discounts())
+    item = self._serialize(product, True, await self._discounts([product]))
     if item is None:
       raise JSRError('not_found', message=f'Product[{id}] is not available!')
     return item
@@ -255,6 +268,12 @@ class ProductService:
     limit = self._pagination(page, page_size)
     normalized_filters = self._normalize_stock_filters(filters)
     variant_condition = self._stock_variant_condition(normalized_filters)
+    product_conditions = [Product.archived.is_(False), *self._product_search_conditions(search)]
+    categories = normalized_filters.get("category", [])
+    if categories:
+      category_filter = Product.category_id.in_(category_tree(categories))
+      product_conditions.append(category_filter)
+
     color_keys = (
       select(ProductVariant.product_id, func.min(AttributeOption.value_sort_key).label("color_key"))
       .join(ProductAttribute, ProductAttribute.variant_id == ProductVariant.id)
@@ -262,38 +281,37 @@ class ProductService:
       .join(Attribute, Attribute.id == AttributeOption.attribute_id)
       .where(Attribute.name == STOCK_ATTRIBUTE_NAMES["color"], variant_condition)
       .group_by(ProductVariant.product_id)
-      .subquery()
     )
-
-    query = (
-      select(Product)
-      .where(
-        Product.archived.is_(False),
-        Product.variants.any(variant_condition),
-        *self._product_search_conditions(search),
+    if categories:
+      # Do not aggregate colors outside the requested category tree.
+      color_keys = color_keys.join(Product, Product.id == ProductVariant.product_id).where(
+        Product.archived.is_(False), category_filter,
       )
+    color_keys = color_keys.subquery()
+
+    # Only IDs need sorting. Avoid loading all variants of the lookahead product.
+    eligible_products = select(ProductVariant.product_id).where(variant_condition)
+    query = (
+      select(Product.id)
+      .where(*product_conditions, Product.id.in_(eligible_products))
       .outerjoin(color_keys, color_keys.c.product_id == Product.id)
       .order_by(func.coalesce(color_keys.c.color_key, b'1'), Product.name, Product.id)
       .offset(page * limit)
       .limit(limit + 1)
-      .options(
-        raiseload("*"),
-        selectinload(Product.category),
-        selectinload(Product.variants.and_(variant_condition))
-          .selectinload(ProductVariant.attributes)
-          .selectinload(ProductAttribute.option)
-          .selectinload(AttributeOption.attribute),
-        selectinload(Product.variants.and_(variant_condition))
-          .selectinload(ProductVariant.offer),
-      )
-      .execution_options(populate_existing=True)
     )
-    categories = normalized_filters.get("category", [])
-    if categories:
-      query = query.where(Product.category_id.in_(category_tree(categories)))
-
-    products = (await self.session.execute(query)).scalars().all()
-    return await self._response(products, page, limit, public=True, page_size=limit)
+    ids = (await self.session.scalars(query)).all()
+    page_ids = ids[:limit]
+    products = []
+    if page_ids:
+      rows = await self.session.scalars(
+        select(Product)
+        .where(Product.id.in_(page_ids))
+        .options(*self._product_loaders(variant_condition))
+        .execution_options(populate_existing=True)
+      )
+      by_id = {product.id: product for product in rows}
+      products = [by_id[key] for key in page_ids if key in by_id]
+    return await self._response(products, page, limit, public=True, has_next_page=len(ids) > limit)
 
   async def _get_stock_availability(self, search: str | None = None, **filters) -> dict[str, Any]:
     normalized_filters = self._normalize_stock_filters(filters)
@@ -435,13 +453,22 @@ class ProductService:
       ],
     )
 
-  async def _discounts(self) -> dict:
+  async def _discounts(self, products: list[Product] | None = None) -> dict:
     query = (
       select(Discount, DiscountProduct.entity_type, DiscountProduct.entity_uuid)
       .outerjoin(DiscountProduct, DiscountProduct.discount_id == Discount.id)
       .where(Discount.active.is_(True), Discount.amount > 0)
       .order_by(Discount.id)
     )
+    if products is not None:
+      # Keep parameter counts bounded for full admin exports.
+      if len(products) + sum(len(p.variants) for p in products) <= 500:
+        variants = [v.uuid for p in products for v in p.variants]
+        query = query.where(or_(
+          Discount.all_products.is_(True),
+          and_(DiscountProduct.entity_type == "product", DiscountProduct.entity_uuid.in_([p.uuid for p in products])),
+          and_(DiscountProduct.entity_type == "variant", DiscountProduct.entity_uuid.in_(variants)),
+        ))
     rules = {}
     for discount, entity_type, entity_uuid in await self.session.execute(query):
       key = None if discount.all_products else (entity_type, entity_uuid)
@@ -464,23 +491,22 @@ class ProductService:
     self,
     products: list[Product],
     page: int,
-    limit: int | None,
+    page_size: int,
     public: bool,
-    page_size: int | None = None,
     total_items: int | None = None,
     total_pages: int | None = None,
+    has_next_page: bool = False,
   ) -> dict[str, Any]:
-    page_products = products if limit is None else products[:limit]
-    discounts = await self._discounts() if page_products else {}
+    discounts = await self._discounts(products) if products else {}
     items = [
-      item for product in page_products
+      item for product in products
       if (item := self._serialize(product, public, discounts)) is not None
     ]
     response = {
       "items": items,
       "page_index": page,
-      "page_size": page_size or limit or self._page_limit(),
-      "has_next_page": limit is not None and len(products) > limit,
+      "page_size": page_size,
+      "has_next_page": has_next_page,
     }
     if total_items is not None:
       response["total_items"] = total_items

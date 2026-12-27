@@ -220,7 +220,7 @@ class MoySkladImportService:
     codes = {self._text(row, "code") for row in rows}
     external_codes = {self._text(row, "externalCode") for row in rows}
     return list((await self.session.execute(
-      select(model).where(or_(
+      select(model).options(raiseload("*")).where(or_(
         model.uuid.in_(identifiers),
         model.code.in_(codes),
         model.external_code.in_(external_codes),
@@ -285,7 +285,7 @@ class MoySkladImportService:
 
     existing = (
       await self.session.execute(
-        select(Attribute).where(Attribute.uuid.in_(definitions)),
+        select(Attribute).options(raiseload("*")).where(Attribute.uuid.in_(definitions)),
       )
     ).scalars().all()
     attributes = {attribute.uuid: attribute for attribute in existing}
@@ -311,7 +311,7 @@ class MoySkladImportService:
 
     existing = (
       await self.session.execute(
-        select(AttributeOption).where(AttributeOption.attribute_id.in_(attribute_ids)),
+        select(AttributeOption).options(raiseload("*")).where(AttributeOption.attribute_id.in_(attribute_ids)),
       )
     ).scalars().all()
     options = {(option.attribute_id, option.value): option for option in existing}
@@ -329,7 +329,7 @@ class MoySkladImportService:
               await self.session.flush()
           except IntegrityError:
             option = await self.session.scalar(
-              select(AttributeOption).where(
+              select(AttributeOption).options(raiseload("*")).where(
                 AttributeOption.attribute_id == attribute.id,
                 AttributeOption.value == value,
               ),
@@ -349,7 +349,7 @@ class MoySkladImportService:
     variant_ids = [variant.id for variant, _ in variants]
     existing = (
       await self.session.execute(
-        select(ProductAttribute).where(ProductAttribute.variant_id.in_(variant_ids)),
+        select(ProductAttribute).options(raiseload("*")).where(ProductAttribute.variant_id.in_(variant_ids)),
       )
     ).scalars().all()
     links = {(link.variant_id, link.option_id): link for link in existing}

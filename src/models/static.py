@@ -2,7 +2,7 @@ from datetime import datetime as dt
 import enum
 
 from sqlalchemy.orm import Mapped, mapped_column, relationship
-from sqlalchemy import Enum, Integer, JSON, Text, String, ForeignKey
+from sqlalchemy import Enum, Integer, JSON, Text, String, ForeignKey, select
 
 from .base import Base
 
@@ -27,13 +27,13 @@ class StaticPage(Base):
     
   @classmethod
   async def collect_locales(cls, session, locale):
-    navbar = {}
-    pages = await cls.all(session)
-    for page in pages:
-      for tr in page.translations:
-        if tr.locale == locale:
-          navbar[page.slug] = tr.title
-    return dict(pages=navbar)
+    # Navigation needs titles only, never the translated page content.
+    rows = await session.execute(
+      select(cls.slug, StaticPagesTranslation.title)
+      .join(cls.translations)
+      .where(StaticPagesTranslation.locale == locale)
+    )
+    return dict(pages={slug: title for slug, title in rows})
   
   @property
   def json(self):
